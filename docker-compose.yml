@@ -1,0 +1,167 @@
+services:
+  keycloak-db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: keycloak
+    volumes:
+      - keycloak_db_data:/var/lib/postgresql/data
+
+  keycloak:
+    build:
+      context: .
+      dockerfile: keycloak/Dockerfile
+    restart: unless-stopped
+    command: start-dev --http-enabled=true --hostname-strict=false
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: keycloak
+
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      
+      KC_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KC_KAFKA_TOPIC: keycloak.auth.events
+      
+    ports:
+      - "8080:8080"
+    depends_on:
+      - keycloak-db
+      - kafka
+      
+      
+  kafka:
+    image: confluentinc/cp-kafka:7.7.1
+    restart: unless-stopped
+    hostname: kafka
+    container_name: keycloak-sync-poc-kafka
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data  
+    environment:
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"
+      KAFKA_LISTENERS: "PLAINTEXT://kafka:29092,CONTROLLER://kafka:29093,PLAINTEXT_HOST://0.0.0.0:9092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+  kafka-connect:
+    build: ./kafka-connect
+    restart: unless-stopped
+    hostname: kafka-connect
+    container_name: keycloak-sync-poc-kafka-connect
+    ports:
+      - "8083:8083"
+    depends_on:
+      - kafka
+      - app-db
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: "kafka:29092"
+      CONNECT_REST_ADVERTISED_HOST_NAME: "kafka-connect"
+      CONNECT_GROUP_ID: "keycloak-sync-connect-cluster"
+
+      CONNECT_CONFIG_STORAGE_TOPIC: "_connect-configs"
+      CONNECT_OFFSET_STORAGE_TOPIC: "_connect-offsets"
+      CONNECT_STATUS_STORAGE_TOPIC: "_connect-status"
+
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+
+      CONNECT_KEY_CONVERTER: "org.apache.kafka.connect.storage.StringConverter"
+      CONNECT_VALUE_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "true"
+
+      CONNECT_PLUGIN_PATH: "/usr/share/java,/usr/share/confluent-hub-components"    
+      
+      
+  kafka-connect-init:
+    image: curlimages/curl:8.10.1
+    restart: "no"
+    depends_on:
+      - kafka-connect
+    volumes:
+      - ./jdbc-sink-event-logs.json:/jdbc-sink-event-logs.json:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "Waiting for Kafka Connect..."
+        until curl -sf http://kafka-connect:8083/connectors > /dev/null; do
+          echo "Kafka Connect is not ready yet..."
+          sleep 3
+        done
+
+        echo "Kafka Connect is ready."
+
+        HTTP_CODE=$$(curl -s -o /tmp/connector-check.json -w "%{http_code}" \
+          http://kafka-connect:8083/connectors/postgres-event-logs-sink)
+
+        echo "Connector check HTTP status: $$HTTP_CODE"
+        cat /tmp/connector-check.json
+        echo ""
+
+        if [ "$$HTTP_CODE" = "200" ]; then
+          echo "Connector already exists."
+        else
+          echo "Registering postgres-event-logs-sink connector..."
+          curl -s -X POST http://kafka-connect:8083/connectors \
+            -H "Content-Type: application/json" \
+            --data @/jdbc-sink-event-logs.json
+          echo ""
+          echo "Connector registration request sent."
+        fi
+
+        echo "Final connectors:"
+        curl -s http://kafka-connect:8083/connectors
+        echo ""
+        
+        
+  app-db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: appdb
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+    ports:
+      - "5433:5432"
+    volumes:
+      - app_db_data:/var/lib/postgresql/data
+
+  sync-service:
+    build: ./sync-service
+    restart: unless-stopped
+    environment:
+      APP_DB_DSN: postgresql://app:app@app-db:5432/appdb
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_ADMIN_USERNAME: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KEYCLOAK_MASTER_REALM: master
+      KEYCLOAK_TARGET_REALM: business-platform
+      KEYCLOAK_TEST_CLIENT_ID: sync-test-client
+    ports:
+      - "8000:8000"
+    depends_on:
+      - app-db
+      - keycloak
+
+volumes:
+  keycloak_db_data:
+  app_db_data:
+  kafka_data:

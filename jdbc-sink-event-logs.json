@@ -1,0 +1,27 @@
+{
+  "name": "postgres-event-logs-sink",
+  "config": {
+    "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+    "tasks.max": "1",
+
+    "topics": "keycloak.auth.events",
+
+    "connection.url": "jdbc:postgresql://app-db:5432/appdb",
+    "connection.user": "app",
+    "connection.password": "app",
+
+    "table.name.format": "event_logs",
+
+    "insert.mode": "upsert",
+    "pk.mode": "record_value",
+    "pk.fields": "event_id",
+
+    "auto.create": "false",
+    "auto.evolve": "false",
+
+    "errors.tolerance": "all",
+	"errors.deadletterqueue.topic.name": "dlq.keycloak.auth.events",
+	"errors.deadletterqueue.topic.replication.factor": "1",
+	"errors.deadletterqueue.context.headers.enable": "true"
+  }
+}
